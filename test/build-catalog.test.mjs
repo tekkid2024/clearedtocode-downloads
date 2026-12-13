@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildCatalog, compareVersions, primaryAsset, replaceBlock, hubTable, loadApps } from '../scripts/build-catalog.mjs';
+import { buildCatalog, compareVersions, primaryAsset, replaceBlock, hubTable, loadApps, releaseSource, REPO } from '../scripts/build-catalog.mjs';
 
 const app = { id: 'demo', title: 'Demo', summary: 's', platform: 'p', category: 'c' };
 const release = (tag, extra = {}) => ({
@@ -57,4 +57,30 @@ test('every app.json in the repository is valid', () => {
   const apps = loadApps();
   assert.ok(apps.length > 0);
   assert.equal(new Set(apps.map(a => a.id)).size, apps.length);
+});
+
+test('a release without a downloadable file never becomes latest', () => {
+  const sums = { name: 'SHA256SUMS.txt', size: 90, state: 'uploaded', browser_download_url: 'https://example/sums' };
+  const { apps: [demo] } = buildCatalog([app], [
+    release('demo-v1.0.0'),
+    release('demo-v1.1.0', { assets: [] }),
+    release('demo-v1.2.0', { assets: [sums, { name: 'Manual.pdf', size: 900, browser_download_url: 'https://example/pdf' }] }),
+    release('demo-v1.3.0', { assets: [{ name: 'Demo.exe', size: 2048, state: 'starter', browser_download_url: 'https://example/x' }] }),
+    release('demo-v1.4.0', { assets: [{ name: 'Demo.exe', size: 0, browser_download_url: 'https://example/x' }] }),
+  ]);
+  assert.equal(demo.latest.version, '1.0.0');
+  assert.deepEqual(demo.releases.map(r => r.version), ['1.0.0']);
+});
+
+test('an app can take its releases from its own repository', () => {
+  const own = { ...app, repo: 'someone/demo-app' };
+  assert.deepEqual(releaseSource(own), { repo: 'someone/demo-app', prefix: 'v' });
+  assert.deepEqual(releaseSource(app), { repo: REPO, prefix: 'demo-v' });
+  const { apps: [demo, local] } = buildCatalog([own, app], {
+    'someone/demo-app': [release('v2.0.0'), release('demo-v9.0.0')],
+    [REPO]: [release('demo-v1.0.0')],
+  });
+  assert.equal(demo.latest.version, '2.0.0');
+  assert.equal(primaryAsset(demo.latest).url, 'https://example/v2.0.0.exe');
+  assert.equal(local.latest.version, '1.0.0');
 });

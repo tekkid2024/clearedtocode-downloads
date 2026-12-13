@@ -1,11 +1,18 @@
 #!/usr/bin/env node
 // Builds catalog.json and the download tables in the READMEs from
-// apps/<id>/app.json plus this repository's GitHub Releases.
-// A release belongs to an app when its tag is "<app id>-v<version>".
+// apps/<id>/app.json plus GitHub Releases.
+// By default an app's releases live in this repository with tags "<app id>-v<version>".
+// An app.json can instead name its own "repo" (owner/name), whose tags are
+// "v<version>" unless it also sets "tagPrefix".
+// A release is only listed, and can only become "latest", once it has a
+// downloadable file attached, so a version is never offered without a file.
 //
-//   node scripts/build-catalog.mjs              fetch releases from the GitHub API
-//   RELEASES_FILE=r.json node scripts/...       use a saved API response instead
-//   GITHUB_TOKEN=...                            optional, raises the API rate limit
+//   node scripts/build-catalog.mjs              fetch releases and write the files
+//   node scripts/build-catalog.mjs --dry-run    show what would change, write nothing
+//   RELEASES_FILE=r.json node scripts/...       use a saved API response instead: an array
+//                                               for this repository, or { "owner/name": [...] }
+//   GITHUB_TOKEN=...                            optional, raises the API rate limit and
+//                                               reads private app repositories
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -34,6 +41,9 @@ export function loadApps(dir = path.join(root, 'apps')) {
       for (const key of ['title', 'summary', 'platform', 'category']) {
         if (!app[key]) throw new Error(`apps/${d.name}/app.json: missing "${key}"`);
       }
+      if (app.repo !== undefined && !/^[\w.-]+\/[\w.-]+$/.test(app.repo)) {
+        throw new Error(`apps/${d.name}/app.json: "repo" must look like "owner/name"`);
+      }
       return app;
     })
     .sort((a, b) => (a.order ?? 99) - (b.order ?? 99) || a.title.localeCompare(b.title));
@@ -56,14 +66,31 @@ function toRelease(r, version) {
   };
 }
 
+// Where an app's releases come from and how its tags start.
+export function releaseSource(app) {
+  const repo = app.repo || REPO;
+  return { repo, prefix: app.tagPrefix ?? (repo === REPO ? `${app.id}-v` : 'v') };
+}
+
+// A file a visitor can actually download: fully uploaded, not empty, and not
+// just the checksum list, a signature or the manual.
+export function isDownloadable(asset) {
+  if (asset.state && asset.state !== 'uploaded') return false;
+  if (!(asset.size > 0)) return false;
+  return !/^SHA256SUMS/i.test(asset.name) && !/\.(pdf|txt|md|sig|asc)$/i.test(asset.name);
+}
+
+// apiReleases: an array (this repository) or { "owner/name": [...] }.
 export function buildCatalog(apps, apiReleases) {
+  const byRepo = Array.isArray(apiReleases) ? { [REPO]: apiReleases } : apiReleases;
   return {
     repo: REPO,
     howToUse: 'apps[].latest is the newest stable release of each app; apps[].releases lists every version, newest first.',
     apps: apps.map(app => {
-      const prefix = `${app.id}-v`;
-      const releases = apiReleases
+      const { repo, prefix } = releaseSource(app);
+      const releases = (byRepo[repo] || [])
         .filter(r => !r.draft && r.tag_name.startsWith(prefix) && /^\d/.test(r.tag_name.slice(prefix.length)))
+        .filter(r => (r.assets || []).some(isDownloadable))
         .map(r => toRelease(r, r.tag_name.slice(prefix.length)))
         .sort((a, b) => compareVersions(b.version, a.version));
       return {
@@ -78,7 +105,7 @@ export function buildCatalog(apps, apiReleases) {
 
 // The installer or package a visitor should click: not the checksum file, not the manual.
 export function primaryAsset(release) {
-  const files = release?.assets.filter(a => !/^SHA256SUMS/i.test(a.name)) || [];
+  const files = release?.assets.filter(isDownloadable) || [];
   return files.find(a => /\.(exe|msi|zip|7z|streamDeckPlugin)$/i.test(a.name)) || files[0] || null;
 }
 
@@ -115,27 +142,51 @@ export function replaceBlock(text, body) {
   return `${text.slice(0, s)}${START}\n${body}\n${text.slice(e)}`;
 }
 
-async function fetchReleases() {
-  if (process.env.RELEASES_FILE) return JSON.parse(fs.readFileSync(process.env.RELEASES_FILE, 'utf8'));
+async function fetchReleases(repo) {
+  if (process.env.RELEASES_FILE) {
+    const saved = JSON.parse(fs.readFileSync(process.env.RELEASES_FILE, 'utf8'));
+    if (Array.isArray(saved)) return repo === REPO ? saved : [];
+    return saved[repo] || [];
+  }
   const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'clearedtocode-catalog' };
   if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
   const all = [];
   for (let page = 1; ; page++) {
-    const res = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=100&page=${page}`, { headers });
-    if (!res.ok) throw new Error(`GitHub API ${res.status}: ${await res.text()}`);
+    const res = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=100&page=${page}`, { headers });
+    if (!res.ok) throw new Error(`GitHub API ${res.status} for ${repo}: ${await res.text()}`);
     const batch = await res.json();
     all.push(...batch);
     if (batch.length < 100) return all;
   }
 }
 
+const dryRun = process.argv.includes('--dry-run');
+const changed = [];
+
 function write(file, text) {
   const old = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
-  if (old !== text) { fs.writeFileSync(file, text); console.log(`updated ${path.relative(root, file)}`); }
+  if (old === text) return;
+  changed.push(path.relative(root, file));
+  if (!dryRun) fs.writeFileSync(file, text);
+  console.log(`${dryRun ? 'would update' : 'updated'} ${path.relative(root, file)}`);
+}
+
+function readCatalog() {
+  try { return JSON.parse(fs.readFileSync(path.join(root, 'catalog.json'), 'utf8')); } catch { return { apps: [] }; }
 }
 
 async function main() {
-  const catalog = buildCatalog(loadApps(), await fetchReleases());
+  const apps = loadApps();
+  const releases = {};
+  for (const repo of new Set(apps.map(a => releaseSource(a).repo))) releases[repo] = await fetchReleases(repo);
+  const before = readCatalog();
+  const catalog = buildCatalog(apps, releases);
+  for (const app of catalog.apps) {
+    const old = before.apps.find(a => a.id === app.id)?.latest;
+    const was = old ? old.version : 'none';
+    const now = app.latest ? `${app.latest.version} (${primaryAsset(app.latest).name})` : 'none';
+    console.log(`${app.id}: ${was === (app.latest?.version || 'none') ? 'unchanged' : `${was} ->`} ${now}`);
+  }
   write(path.join(root, 'catalog.json'), `${JSON.stringify(catalog, null, 2)}\n`);
   const readme = path.join(root, 'README.md');
   write(readme, replaceBlock(fs.readFileSync(readme, 'utf8'), hubTable(catalog)));
@@ -144,6 +195,8 @@ async function main() {
     const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : `# ${app.title}\n\n${app.summary}\n\n## Downloads\n`;
     write(file, replaceBlock(text, appTable(app)));
   }
+  if (!changed.length) console.log('catalog already up to date');
+  else if (dryRun) console.log(`dry run: ${changed.length} file(s) would change, nothing written`);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
